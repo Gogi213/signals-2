@@ -1,4 +1,4 @@
-Спецификация сигналов
+# Спецификация сигналов
 
 ## 1. Логика генерации сигнала
 
@@ -9,11 +9,11 @@
 * Рассчитывается процентиль объёма за период `vol_period` (по умолчанию 20 баров).
 * Условие:
 
-  ```
-  volume <= percentile(volume, vol_period, vol_pctl)
-  ```
+```
+volume <= percentile(volume, vol_period, vol_pctl)  
+```
 
-  где `vol_pctl = 5.0%` по умолчанию.
+где `vol_pctl = 5.0%` по умолчанию.
 
 ### 1.2. Узкий диапазон цены (`narrowRng`)
 
@@ -21,34 +21,40 @@
 * Рассчитывается процентиль диапазона за `range_period` (по умолчанию 30 баров).
 * Условие:
 
-  ```
-  (high - low) <= percentile(range, range_period, rng_pctl)
-  ```
+```
+(high - low) <= percentile(range, range_period, rng_pctl)  
+```
 
-  где `rng_pctl = 5.0%` по умолчанию.
+где `rng_pctl = 5.0%` по умолчанию.
 
 ### 1.3. Высокий NATR (`highNatr`)
 
-* Считается нормализованный ATR за период `natr_period` (по умолчанию 20 баров).
+* ATR рассчитывается по формуле Уайлдера (MMA, Wilder’s Moving Average).
+* NATR определяется как:
+
+```
+NATR = (ATR(natr_period, MMA) / close) * 100  
+```
+
 * Условие:
 
-  ```
-  natr(natr_period) > natr_min
-  ```
+```
+NATR > natr_min  
+```
 
-  где `natr_min = 0.6%` по умолчанию.
+где `natr_min = 0.6%` по умолчанию.
 
 ### 1.4. Фильтр по росту (`growthFilter`)
 
 * Рассчитывается рост цены за `lookback_period` (по умолчанию 50 баров).
 * Условие:
 
-  ```
-  growth_pct = (current_close - close[lookback_period]) / close[lookback_period] * 100
-  growth_pct >= min_growth_pct
-  ```
+```
+growth_pct = (current_close - close[lookback_period]) / close[lookback_period] * 100  
+growth_pct >= min_growth_pct  
+```
 
-  где `min_growth_pct = -0.1%` по умолчанию.
+где `min_growth_pct = -0.1%` по умолчанию.
 
 ### 1.5. Итоговый сигнал
 
@@ -56,9 +62,7 @@
 * Финальный сигнал = `signalRaw AND growthFilter`.
 * Формула:
 
-  ```
-  signal = (lowVol AND narrowRng AND highNatr) AND (growth_pct >= min_growth_pct)
-  ```
-
----
+```
+signal = (lowVol AND narrowRng AND highNatr) AND (growth_pct >= min_growth_pct)  
+```
 
