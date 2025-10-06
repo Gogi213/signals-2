@@ -10,10 +10,10 @@
 * Условие:
 
 ```
-volume <= percentile(volume, vol_period, vol_pctl)  
+volume <= percentile(volume, vol_period, vol_pctl)
 ```
 
-где `vol_pctl = 5.0%` по умолчанию.
+где `vol_pctl = 1.0%` по умолчанию.
 
 ### 1.2. Узкий диапазон цены (`narrowRng`)
 
@@ -22,10 +22,10 @@ volume <= percentile(volume, vol_period, vol_pctl)
 * Условие:
 
 ```
-(high - low) <= percentile(range, range_period, rng_pctl)  
+(high - low) <= percentile(range, range_period, rng_pctl)
 ```
 
-где `rng_pctl = 5.0%` по умолчанию.
+где `rng_pctl = 1.0%` по умолчанию.
 
 ### 1.3. Высокий NATR (`highNatr`)
 
@@ -39,10 +39,10 @@ NATR = (ATR(natr_period, MMA) / close) * 100
 * Условие:
 
 ```
-NATR > natr_min  
+NATR > natr_min
 ```
 
-где `natr_min = 0.6%` по умолчанию.
+где `natr_min = 0.35%` по умолчанию.
 
 ### 1.4. Фильтр по росту (`growthFilter`)
 
@@ -65,4 +65,3 @@ growth_pct >= min_growth_pct
 ```
 signal = (lowVol AND narrowRng AND highNatr) AND (growth_pct >= min_growth_pct)  
 ```
-

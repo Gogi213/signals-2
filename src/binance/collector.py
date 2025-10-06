@@ -3,11 +3,7 @@
 Следует принципам из code-expert.md: простота, минимальные зависимости.
 """
 
-import json
-import time
-import threading
 from typing import Dict, List, Optional, Callable
-from pathlib import Path
 import logging
 
 from .client import BinanceWebSocketClient
@@ -18,28 +14,26 @@ logger = logging.getLogger(__name__)
 
 class TradeCollector:
     """Собирает trades с фьючерсного рынка Binance."""
-    
-    def __init__(self, min_volume_usd: float = 100_000_000, save_to_file: bool = True):
+
+    def __init__(
+        self,
+        min_volume_usd: float = 100_000_000,
+        blacklist: Optional[List[str]] = None
+    ):
         """
         Инициализация сборщика trades.
-        
+
         Args:
             min_volume_usd: Минимальный суточный объем для фильтрации
-            save_to_file: Сохранять ли trades в файл
+            blacklist: Список символов для исключения
         """
         self.client = BinanceWebSocketClient()
         self.filter = VolumeFilter(min_volume_usd)
         self.min_volume_usd = min_volume_usd
-        self.save_to_file = save_to_file
+        self.blacklist = set(blacklist) if blacklist else set()
         self.is_running = False
-        self.collected_trades: List[Dict] = []
         self.symbols: List[str] = []
         self.trade_callbacks: List[Callable] = []
-        
-        # Создание папки для данных
-        if self.save_to_file:
-            self.data_dir = Path("data")
-            self.data_dir.mkdir(exist_ok=True)
     
     def add_trade_callback(self, callback: Callable) -> None:
         """Добавляет callback для обработки новых trades."""
@@ -65,11 +59,28 @@ class TradeCollector:
         if not filtered_symbols:
             logger.error("Нет инструментов с объемом выше порога")
             return False
-        
+
         # Извлечение названий символов
-        self.symbols = self.filter.extract_symbol_names(filtered_symbols)
+        symbols = self.filter.extract_symbol_names(filtered_symbols)
+
+        # Фильтрация только USDT пар
+        symbols_before_usdt = len(symbols)
+        symbols = [s for s in symbols if s.endswith('USDT')]
+        non_usdt_count = symbols_before_usdt - len(symbols)
+        if non_usdt_count > 0:
+            logger.info(f"Отфильтровано {non_usdt_count} не-USDT пар (USDC, BUSD и т.д.)")
+
+        # Фильтрация по blacklist
+        if self.blacklist:
+            symbols_before = len(symbols)
+            symbols = [s for s in symbols if s not in self.blacklist]
+            blacklisted_count = symbols_before - len(symbols)
+            if blacklisted_count > 0:
+                logger.info(f"Исключено {blacklisted_count} монет из blacklist")
+
+        self.symbols = symbols
         logger.info(f"Отобрано {len(self.symbols)} инструментов для сбора trades")
-        
+
         return True
     
     def start_collection(self) -> bool:
@@ -107,20 +118,15 @@ class TradeCollector:
         """Останавливает сбор trades."""
         if not self.is_running:
             return
-        
+
         self.is_running = False
         self.client.close()
-        
-        # Сохранение данных при остановке (даже если меньше 100)
-        if self.save_to_file and self.collected_trades:
-            self._save_trades_to_file()
-        
         logger.info("Сбор trades остановлен")
     
     def _handle_trade(self, data: Dict) -> None:
         """
         Обрабатывает входящие данные о trades.
-        
+
         Args:
             data: Данные о trade от WebSocket
         """
@@ -128,7 +134,7 @@ class TradeCollector:
             trade_data = data.get('data', {})
             if not trade_data:
                 return
-            
+
             # Извлечение основных полей
             processed_trade = {
                 'symbol': trade_data.get('s'),
@@ -137,50 +143,29 @@ class TradeCollector:
                 'time': trade_data.get('T'),
                 'is_buyer_maker': trade_data.get('m', False)
             }
-            
-            # Добавление в коллекцию
-            self.collected_trades.append(processed_trade)
-            
+
+            # Валидация trade данных - отбрасываем невалидные trades
+            if processed_trade['price'] <= 0 or processed_trade['quantity'] <= 0:
+                logger.warning(
+                    f"Invalid trade data filtered: {processed_trade['symbol']} "
+                    f"price={processed_trade['price']} qty={processed_trade['quantity']}"
+                )
+                return
+
+            if processed_trade['time'] is None:
+                logger.warning(f"Trade without timestamp filtered: {processed_trade['symbol']}")
+                return
+
             # Вызов callbacks
             for callback in self.trade_callbacks:
                 try:
                     callback(processed_trade)
                 except Exception as e:
                     logger.error(f"Ошибка в callback для trade: {e}")
-            
-            # Периодическое сохранение в файл
-            if self.save_to_file and len(self.collected_trades) % 100 == 0:
-                self._save_trades_to_file()
-                
+
         except (ValueError, TypeError) as e:
             logger.error(f"Ошибка обработки trade: {e}")
-    
-    def _save_trades_to_file(self) -> None:
-        """Сохраняет собранные trades в файл."""
-        if not self.collected_trades:
-            return
-        
-        timestamp = int(time.time())
-        filename = self.data_dir / f"trades_{timestamp}.json"
-        
-        try:
-            # Преобразование Path в строку для совместимости
-            filename_str = str(filename)
-            with open(filename_str, 'w') as f:
-                json.dump(self.collected_trades, f)
-            
-            logger.info(f"Сохранено {len(self.collected_trades)} trades в {filename_str}")
-            
-            # Очистка коллекции после сохранения
-            self.collected_trades = []
-            
-        except Exception as e:
-            logger.error(f"Ошибка сохранения trades в файл: {e}")
-    
-    def get_collected_trades_count(self) -> int:
-        """Возвращает количество собранных trades."""
-        return len(self.collected_trades)
-    
+
     def get_symbols_count(self) -> int:
         """Возвращает количество отслеживаемых символов."""
         return len(self.symbols)
@@ -188,19 +173,21 @@ class TradeCollector:
 
 # Пример использования
 if __name__ == "__main__":
+    import time
+
     logging.basicConfig(level=logging.INFO)
-    
+
     def trade_handler(trade: Dict) -> None:
         """Пример обработчика trades."""
         symbol = trade['symbol']
         price = trade['price']
         quantity = trade['quantity']
         logger.info(f"Trade: {symbol} - {quantity} @ {price}")
-    
+
     # Создание и запуск сборщика
     collector = TradeCollector()
     collector.add_trade_callback(trade_handler)
-    
+
     try:
         if collector.start_collection():
             # Сбор данных в течение 60 секунд
