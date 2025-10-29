@@ -4,7 +4,7 @@ Binance WebSocket клиент для сбора данных с фьючерс�
 """
 
 import websocket
-import json
+import orjson  # Быстрый JSON парсинг (3-5x быстрее стандартного)
 import threading
 import time
 from typing import Dict, List, Callable, Optional
@@ -102,7 +102,7 @@ class BinanceWebSocketClient:
             "id": int(time.time() * 1000)
         }
 
-        self.ws.send(json.dumps(subscribe_msg))
+        self.ws.send(orjson.dumps(subscribe_msg).decode('utf-8'))
         logger.info(f"Подписка на trades для {len(symbols)} символов")
     
     def get_exchange_info(self) -> Optional[Dict]:
@@ -132,7 +132,7 @@ class BinanceWebSocketClient:
     def _on_message(self, ws, message: str) -> None:
         """Обрабатывает входящие сообщения."""
         try:
-            data = json.loads(message)
+            data = orjson.loads(message)
             
             # Определение типа потока и вызов соответствующего callback
             if 'stream' in data:
@@ -152,7 +152,7 @@ class BinanceWebSocketClient:
             else:
                 logger.debug(f"Получено сообщение: {data}")
                 
-        except json.JSONDecodeError as e:
+        except orjson.JSONDecodeError as e:
             logger.error(f"Ошибка декодирования JSON: {e}")
         except Exception as e:
             logger.error(f"Ошибка обработки сообщения: {e}")

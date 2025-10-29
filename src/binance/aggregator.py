@@ -1,5 +1,5 @@
 """
-Модуль для агрегации trades в 10-секундные свечи.
+Модуль для агрегации trades в 1-секундные свечи.
 
 Агрегирует trades + закрывает свечи по таймеру (worker thread).
 Следует принципам YAGNI и KISS из code-expert.md.
@@ -18,7 +18,7 @@ class SimpleCandleAggregator:
     """
     Простой агрегатор свечей.
 
-    Агрегирует trades в 10-секундные OHLCV свечи, автоматически закрывает
+    Агрегирует trades в 1-секундные OHLCV свечи, автоматически закрывает
     свечи по таймеру (worker thread) для предотвращения пропусков интервалов.
 
     Архитектура: trades → active_candles → worker (timer) → callback(candle)
@@ -26,9 +26,10 @@ class SimpleCandleAggregator:
 
     def __init__(
         self,
-        interval_seconds: int = 10,
+        interval_seconds: int = 1,
         on_candle_complete: Optional[Callable[[Candle], None]] = None,
-        check_interval: float = 1.0
+        check_interval: float = 1.0,
+        market_print_threshold_usd: float = 50.0
     ):
         """
         Инициализация агрегатора.
@@ -37,30 +38,41 @@ class SimpleCandleAggregator:
             interval_seconds: Интервал свечи в секундах
             on_candle_complete: Callback для завершенных свечей
             check_interval: Интервал проверки истечения свечей (секунды)
+            market_print_threshold_usd: Порог для определения крупной сделки (в USDT)
         """
         self.interval_seconds = interval_seconds
+        self.market_print_threshold_usd = market_print_threshold_usd
         self.active_candles: Dict[str, Candle] = {}
         self.on_candle_complete = on_candle_complete
         self.check_interval = check_interval
-        self._lock = threading.Lock()
+        # Lock per symbol для параллельной обработки разных символов
+        self._symbol_locks: Dict[str, threading.Lock] = {}
+        self._locks_lock = threading.Lock()  # Защита для создания новых locks
         self._running = False
         self._worker_thread = None
 
-        logger.info(f"SimpleCandleAggregator инициализирован (интервал {interval_seconds}с)")
+        logger.info(
+            f"SimpleCandleAggregator инициализирован (интервал {interval_seconds}с, "
+            f"принт > ${market_print_threshold_usd}, lock per symbol)"
+        )
 
-    def add_trade(self, symbol: str, price: float, quantity: float, timestamp: int) -> bool:
+    def add_trade(self, trade: Dict) -> bool:
         """
         Добавление trade в агрегатор.
 
         Args:
-            symbol: Торговая пара
-            price: Цена сделки
-            quantity: Количество в сделке
-            timestamp: Время сделки в миллисекундах
+            trade: Словарь с данными о сделке от TradeCollector.
+                   Ожидаемые ключи: 'symbol', 'price', 'quantity', 'time', 'is_buyer_maker'.
 
         Returns:
             True если trade обработан успешно
         """
+        symbol = trade['symbol']
+        price = trade['price']
+        quantity = trade['quantity']
+        timestamp = trade['time']
+        is_buyer_maker = trade['is_buyer_maker']
+
         # Валидация trade данных (defense-in-depth)
         if price <= 0 or quantity <= 0:
             logger.warning(
@@ -70,7 +82,14 @@ class SimpleCandleAggregator:
             return False
 
         try:
-            with self._lock:
+            # Получаем или создаём lock для символа (thread-safe)
+            with self._locks_lock:
+                if symbol not in self._symbol_locks:
+                    self._symbol_locks[symbol] = threading.Lock()
+                symbol_lock = self._symbol_locks[symbol]
+
+            # Блокируем только данный символ (не весь aggregator)
+            with symbol_lock:
                 # Определяем временную метку начала свечи
                 candle_timestamp = get_candle_timestamp(timestamp, self.interval_seconds)
 
@@ -94,7 +113,12 @@ class SimpleCandleAggregator:
                         low=price,
                         close=price,
                         volume=quantity,
-                        trades_count=1
+                        trades_count=1,
+                        direction=None,
+                        long_prints=0.0,
+                        short_prints=0.0,
+                        first_high_time=timestamp,  # Первая сделка определяет high
+                        first_low_time=timestamp    # Первая сделка определяет low
                     )
 
                     # CRITICAL DEBUG: Verify candle was created correctly
@@ -118,6 +142,14 @@ class SimpleCandleAggregator:
                             f"This should NEVER happen! trades={active_candle.trades_count}"
                         )
 
+                    # Отслеживаем время первого достижения high
+                    if price > active_candle.high and active_candle.first_high_time is None:
+                        active_candle.first_high_time = timestamp
+                    
+                    # Отслеживаем время первого достижения low
+                    if price < active_candle.low and active_candle.first_low_time is None:
+                        active_candle.first_low_time = timestamp
+
                     active_candle.high = max(active_candle.high, price)
                     new_low = min(active_candle.low, price)
 
@@ -133,8 +165,22 @@ class SimpleCandleAggregator:
                     active_candle.volume += quantity
                     active_candle.trades_count += 1
 
+                    # Подсчет объемов принтов (только для сделок выше порога)
+                    trade_value = price * quantity
+                    if trade_value >= self.market_print_threshold_usd:
+                        if is_buyer_maker:
+                            # Покупатель - мейкер (пассивный), значит, продавец - тейкер (агрессор)
+                            # Это short-принт (агрессивная продажа)
+                            active_candle.short_prints += quantity
+                        else:
+                            # Покупатель - тейкер (агрессор)
+                            # Это long-принт (агрессивная покупка)
+                            active_candle.long_prints += quantity
+
             # Вызываем callback вне lock для избежания deadlock
             if completed_candle and self.on_candle_complete:
+                # Определяем направление перед вызовом callback
+                self._finalize_candle(completed_candle)
                 self.on_candle_complete(completed_candle)
 
             return True
@@ -172,14 +218,23 @@ class SimpleCandleAggregator:
             self._worker_thread.join(timeout=2.0)
 
         # Принудительно закрываем все активные свечи
-        with self._lock:
-            closed_candles = self.active_candles.copy()
-            self.active_candles.clear()
-            logger.info(f"Принудительно закрыто {len(closed_candles)} свечей")
+        # Получаем все символы
+        symbols = list(self.active_candles.keys())
+        closed_candles = {}
+
+        for symbol in symbols:
+            if symbol in self._symbol_locks:
+                with self._symbol_locks[symbol]:
+                    if symbol in self.active_candles:
+                        closed_candles[symbol] = self.active_candles.pop(symbol)
+
+        logger.info(f"Принудительно закрыто {len(closed_candles)} свечей")
 
         # Вызываем callbacks вне lock
         if self.on_candle_complete:
             for candle in closed_candles.values():
+                # Определяем направление перед вызовом callback
+                self._finalize_candle(candle)
                 self.on_candle_complete(candle)
 
         logger.info("Агрегатор остановлен")
@@ -188,12 +243,17 @@ class SimpleCandleAggregator:
         """Проверка и закрытие свечей, у которых истекло время."""
         current_time = int(time.time() * 1000)
 
-        # Получаем копию списка символов для безопасной итерации
-        with self._lock:
-            symbols = list(self.active_candles.keys())
+        # Получаем список символов (не требует lock - read-only операция на keys)
+        symbols = list(self.active_candles.keys())
 
         for symbol in symbols:
-            with self._lock:
+            # Получаем lock для конкретного символа
+            if symbol not in self._symbol_locks:
+                continue
+
+            symbol_lock = self._symbol_locks[symbol]
+
+            with symbol_lock:
                 active_candle = self.active_candles.get(symbol)
 
                 if not active_candle:
@@ -211,6 +271,8 @@ class SimpleCandleAggregator:
 
             # Вызываем callback вне lock
             if closed_candle and self.on_candle_complete:
+                # Определяем направление перед вызовом callback
+                self._finalize_candle(closed_candle)
                 self.on_candle_complete(closed_candle)
 
     def get_active_symbols(self) -> list:
@@ -220,5 +282,45 @@ class SimpleCandleAggregator:
         Returns:
             Список символов
         """
-        with self._lock:
-            return list(self.active_candles.keys())
+        # Read-only операция, не требует lock
+        return list(self.active_candles.keys())
+
+    def _finalize_candle(self, candle: Candle) -> None:
+        """
+        Выполняет финальные расчеты для свечи перед ее отправкой.
+        - Расчет HLdir
+        - Определение направления (direction)
+        """
+        # 1. Расчет HLdir
+        candle_range = candle.high - candle.low
+        if candle_range > 0:
+            # Формула: (close - low) / (high - low)
+            # Результат от 0 (закрытие на минимуме) до 1 (закрытие на максимуме)
+            candle.HLdir = (candle.close - candle.low) / candle_range
+        else:
+            # Если диапазон 0, цена не менялась. Считаем, что закрытие было посередине.
+            candle.HLdir = 0.5
+
+        # 2. Определение направления (direction)
+        if candle.first_high_time is None or candle.first_low_time is None:
+            # Если не удалось определить время, используем OHLC
+            if candle.close > candle.open:
+                candle.direction = 1
+            elif candle.close < candle.open:
+                candle.direction = 0
+            else:
+                candle.direction = None
+        else:
+            # Сравниваем время достижения high и low
+            if candle.first_high_time < candle.first_low_time:
+                candle.direction = 1  # High достигнут раньше
+            elif candle.first_low_time < candle.first_high_time:
+                candle.direction = 0  # Low достигнут раньше
+            else:
+                # Если времена одинаковы, используем OHLC
+                if candle.close > candle.open:
+                    candle.direction = 1
+                elif candle.close < candle.open:
+                    candle.direction = 0
+                else:
+                    candle.direction = None

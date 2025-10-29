@@ -1,6 +1,10 @@
 # Минимальные зависимости для Спринта 1
 # Следование принципам из code-expert.md: минимальное количество библиотек
 
-websocket-client==2.1.0
+websocket-client==1.9.0
 requests==2.31.0
 python-dotenv==1.0.0
+
+# Performance optimizations (Спринт 2)
+orjson==3.9.10  # Быстрый JSON парсинг (3-5x быстрее стандартного)
+numpy==1.26.2   # Векторизация вычислений

@@ -5,7 +5,7 @@
 """
 
 from dataclasses import dataclass
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 import time
 import json
 
@@ -22,6 +22,14 @@ class Candle:
     volume: float    # Объем торгов
     trades_count: int # Количество сделок
     
+    # Новые поля для направления и принтов
+    direction: Optional[int] = None      # 1 = лонговое направление, 0 = шортовое
+    long_prints: float = 0.0            # Объем лонговых принтов
+    short_prints: float = 0.0           # Объем шортовых принтов
+    HLdir: Optional[float] = None       # Индикатор направления (0-1)
+    first_high_time: Optional[int] = None   # Время первого достижения high
+    first_low_time: Optional[int] = None    # Время первого достижения low
+    
     def to_dict(self) -> Dict[str, Any]:
         """Преобразование свечи в словарь."""
         return {
@@ -32,7 +40,13 @@ class Candle:
             'low': self.low,
             'close': self.close,
             'volume': self.volume,
-            'trades_count': self.trades_count
+            'trades_count': self.trades_count,
+            'direction': self.direction,
+            'long_prints': self.long_prints,
+            'short_prints': self.short_prints,
+            'HLdir': self.HLdir,
+            'first_high_time': self.first_high_time,
+            'first_low_time': self.first_low_time
         }
     
     def to_json(self) -> str:
@@ -52,7 +66,13 @@ class Candle:
             low=data['low'],
             close=data['close'],
             volume=data['volume'],
-            trades_count=data['trades_count']
+            trades_count=data['trades_count'],
+            direction=data.get('direction'),
+            long_prints=data.get('long_prints', 0.0),
+            short_prints=data.get('short_prints', 0.0),
+            HLdir=data.get('HLdir'),
+            first_high_time=data.get('first_high_time'),
+            first_low_time=data.get('first_low_time')
         )
     
     @classmethod
@@ -62,7 +82,7 @@ class Candle:
         return cls.from_dict(data)
 
 
-def get_candle_timestamp(timestamp_ms: int, interval_seconds: int = 10) -> int:
+def get_candle_timestamp(timestamp_ms: int, interval_seconds: int = 1) -> int:
     """
     Получение временной метки начала свечи.
     
@@ -97,5 +117,10 @@ def create_empty_candle(symbol: str, timestamp: int) -> Candle:
         low=0.0,
         close=0.0,
         volume=0.0,
-        trades_count=0
+        trades_count=0,
+        direction=None,
+        long_prints=0.0,
+        short_prints=0.0,
+        first_high_time=None,
+        first_low_time=None
     )

@@ -1,5 +1,5 @@
 """
-HFT система: сбор trades и агрегация в 10-секундные свечи.
+HFT система: сбор trades и агрегация в 1-секундные свечи.
 
 Минимальная архитектура (YAGNI + KISS):
 - TradeCollector: WebSocket + фильтр по объему
@@ -67,8 +67,12 @@ def on_candle_complete(candle: Candle):
     """
     from datetime import datetime
 
-    # Проверка свечи на нули в OHLCV
+    # Логирование OHLC и проверка на нули
     if data_logger:
+        # Логируем каждую свечу
+        data_logger.log_ohlc(candle)
+        
+        # Проверяем на наличие проблем
         has_trouble = data_logger.check_and_log_trouble(candle)
         if has_trouble:
             logger.warning(f"{candle.symbol}: обнаружены нули в OHLCV!")
@@ -85,10 +89,12 @@ def on_candle_complete(candle: Candle):
         price_fmt = ".2f"
 
     # Выводим свечу
+    hldir_str = f"{candle.HLdir:.2f}" if candle.HLdir is not None else "N/A"
     print(f"{candle.symbol} | {candle_time} | "
           f"O:{candle.open:{price_fmt}} H:{candle.high:{price_fmt}} "
           f"L:{candle.low:{price_fmt}} C:{candle.close:{price_fmt}} | "
-          f"V:{candle.volume:.4f} T:{candle.trades_count}")
+          f"V:{candle.volume:.2f} T:{candle.trades_count} | "
+          f"HLdir:{hldir_str} LP:{candle.long_prints:.2f} SP:{candle.short_prints:.2f}")
 
     # Проверяем сигналы
     if signal_generator:
@@ -124,8 +130,9 @@ def main():
 
         # Создание агрегатора свечей (10с интервал)
         aggregator = SimpleCandleAggregator(
-            interval_seconds=10,
-            on_candle_complete=on_candle_complete
+            interval_seconds=1,
+            on_candle_complete=on_candle_complete,
+            market_print_threshold_usd=50.0
         )
         aggregator.start()
         logger.info("Агрегатор свечей запущен")
@@ -143,15 +150,9 @@ def main():
         )
 
         # Callback для передачи trades в агрегатор
-        def trade_handler(trade):
-            aggregator.add_trade(
-                symbol=trade['symbol'],
-                price=trade['price'],
-                quantity=trade['quantity'],
-                timestamp=trade['time']
-            )
-
-        collector.add_trade_callback(trade_handler)
+        # Прямая передача trades в агрегатор, т.к. их интерфейсы теперь совместимы.
+        # Это устраняет "костыль" (lambda/handler-адаптер).
+        collector.add_trade_callback(aggregator.add_trade)
 
         # Запуск сбора trades
         if collector.start_collection():

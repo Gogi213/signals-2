@@ -1,13 +1,15 @@
 """
-Генератор торговых сигналов на основе стратегии узких консолидаций.
+Генератор торговых сигналов на основе стратегии консолидации и подтверждения направления.
 
-Реализует логику из signals.txt:
-- Низкий объем (percentile 5% за 20 баров)
-- Узкий диапазон (percentile 5% за 30 баров)
-- Высокий NATR (> 0.6%)
-- Фильтр роста (>= -0.1% за 50 баров)
+Реализует Этапы 1 и 2 из `signals.txt`.
 
-Сигнал = (lowVol AND narrowRng AND highNatr) AND growthFilter
+Этап 1: Генерация "сигнала-кандидата" (CONSOLIDATION)
+- Низкий объем, узкий диапазон, минимальная волатильность, недавний рост.
+
+Этап 2: Подтверждение направления (LONG/SHORT)
+- Анализ "принтов" (соотношение long/short prints).
+- Анализ индикатора `HLdir`.
+- Комбинированная логика входа (`entry_logic_mode`).
 """
 
 import logging
@@ -21,13 +23,8 @@ logger = logging.getLogger(__name__)
 
 class SignalGenerator:
     """
-    Генератор сигналов на основе стратегии узких консолидаций.
-
-    Ищет инструменты с:
-    - Низким объемом торгов
-    - Узким диапазоном цены
-    - Высокой нормализованной волатильностью (NATR)
-    - Отсутствием сильного падения
+    Генерирует направленные торговые сигналы (LONG/SHORT), комбинируя
+    поиск консолидаций (Этап 1) и подтверждение направления (Этап 2).
     """
 
     def __init__(
@@ -35,28 +32,24 @@ class SignalGenerator:
         window_size: int = 60,
         vol_period: int = 20,
         vol_pctl: float = 1.0,
-        range_period: int = 30,
+        range_period: int = 20,
         rng_pctl: float = 1.0,
-        natr_period: int = 14,
+        natr_period: int = 10,
         natr_min: float = 0.35,
-        lookback_period: int = 50,
-        min_growth_pct: float = -0.1
+        lookback_period: int = 20,
+        min_growth_pct: float = 1.0,
+        # Параметры для Этапа 2: Подтверждение направления
+        prints_analysis_period: int = 2,
+        prints_threshold_ratio: float = 1.0,
+        hldir_window: int = 10,
+        hldir_offset: int = 0,
+        entry_logic_mode: str = "Принты и HLdir"
     ):
         """
         Инициализация генератора.
-
-        Args:
-            window_size: Размер окна для хранения свечей (должен быть >= lookback_period)
-            vol_period: Период для расчета процентиля объема
-            vol_pctl: Процентиль объема (%)
-            range_period: Период для расчета процентиля диапазона
-            rng_pctl: Процентиль диапазона (%)
-            natr_period: Период для расчета ATR
-            natr_min: Минимальный NATR (%)
-            lookback_period: Период для расчета роста
-            min_growth_pct: Минимальный рост (%)
         """
-        self.window_size = max(window_size, lookback_period + 1)
+        # Параметры Этапа 1
+        self.window_size = max(window_size, lookback_period + 1, natr_period + 1)
         self.vol_period = vol_period
         self.vol_pctl = vol_pctl
         self.range_period = range_period
@@ -66,8 +59,14 @@ class SignalGenerator:
         self.lookback_period = lookback_period
         self.min_growth_pct = min_growth_pct
 
+        # Параметры Этапа 2
+        self.prints_analysis_period = prints_analysis_period
+        self.prints_threshold_ratio = prints_threshold_ratio
+        self.hldir_window = hldir_window
+        self.hldir_offset = hldir_offset
+        self.entry_logic_mode = entry_logic_mode
+
         self.windows: Dict[str, RollingWindow] = {}
-        self.atr_values: Dict[str, float] = {}  # Храним последний ATR для каждого символа
         self.last_check_details: Optional[Dict] = None  # Детали последней проверки
 
         logger.info(
@@ -79,54 +78,36 @@ class SignalGenerator:
 
     def on_candle(self, candle: Candle) -> Optional[str]:
         """
-        Обработка новой свечи и проверка условий сигнала.
-
-        Args:
-            candle: Завершенная свеча
-
-        Returns:
-            'CONSOLIDATION' если все условия выполнены, иначе None
+        Обработка новой свечи, проверка на сигнал-кандидат и определение направления.
         """
         # Создаем window для символа если нужно
         if candle.symbol not in self.windows:
             self.windows[candle.symbol] = RollingWindow(self.window_size)
-            self.atr_values[candle.symbol] = 0.0
 
         # Добавляем свечу в window
         window = self.windows[candle.symbol]
         window.add_candle(candle)
 
-        # Нужно минимум lookback_period + 1 свечей для анализа
-        if len(window) < self.lookback_period + 1:
-            # Недостаточно данных для анализа
+        # Проверяем, достаточно ли данных для самого длинного периода
+        required_data_length = max(self.lookback_period + 1, self.natr_period + 1)
+        if len(window) < required_data_length:
             self.last_check_details = {
-                'lowVol': False,
-                'vol_value': 0.0,
-                'vol_threshold': 0.0,
-                'narrowRng': False,
-                'rng_value': 0.0,
-                'rng_threshold': 0.0,
-                'highNatr': False,
-                'natr_value': 0.0,
-                'natr_threshold': float(self.natr_min),
-                'growthOk': False,
-                'growth_value': 0.0,
-                'growth_threshold': float(self.min_growth_pct),
                 'insufficient_data': True,
                 'candles_have': len(window),
-                'candles_need': self.lookback_period + 1
+                'candles_need': required_data_length
             }
             return None
 
-        candles = window.get_candles()
+        # Получаем все данные в виде NumPy массивов
+        data = window.get_data()
 
         # Проверяем все условия и собираем детали
-        low_vol, vol_details = self._check_low_volume(candles)
-        narrow_rng, rng_details = self._check_narrow_range(candles)
-        high_natr, natr_details = self._check_high_natr(candles, candle.symbol)
-        growth_ok, growth_details = self._check_growth_filter(candles)
+        low_vol, vol_details = self._check_low_volume(data)
+        narrow_rng, rng_details = self._check_narrow_range(data)
+        high_natr, natr_details = self._check_high_natr(data)
+        growth_ok, growth_details = self._check_growth_filter(data)
 
-        # Сохраняем детали последней проверки (конвертируем numpy типы в Python)
+        # Сохраняем детали последней проверки
         self.last_check_details = {
             'lowVol': bool(low_vol),
             'vol_value': float(vol_details['value']),
@@ -139,186 +120,116 @@ class SignalGenerator:
             'natr_threshold': float(self.natr_min),
             'growthOk': bool(growth_ok),
             'growth_value': float(growth_details['value']),
-            'growth_threshold': float(self.min_growth_pct)
+            'growth_threshold': float(self.min_growth_pct),
+            'insufficient_data': False
         }
 
-        # Логируем детали (для отладки)
-        if low_vol and narrow_rng and high_natr:
-            logger.debug(
-                f"{candle.symbol}: lowVol={low_vol}, narrowRng={narrow_rng}, "
-                f"highNatr={high_natr}, growth={growth_ok}"
-            )
+        # Этап 1: Проверка на "сигнал-кандидат"
+        is_candidate = low_vol and narrow_rng and high_natr and growth_ok
+        if not is_candidate:
+            return None
 
-        # Итоговый сигнал
-        if low_vol and narrow_rng and high_natr and growth_ok:
-            logger.info(f"{candle.symbol}: CONSOLIDATION signal")
-            return "CONSOLIDATION"
+        logger.info(f"{candle.symbol}: CONSOLIDATION signal candidate found. Checking for direction...")
+
+        # Этап 2: Подтверждение направления
+        direction = self._determine_direction(data)
+
+        if direction:
+            logger.info(f"{candle.symbol}: Direction confirmed: {direction}. Final signal!")
+            return direction
 
         return None
 
-    def _check_low_volume(self, candles: list):
-        """
-        Проверка условия низкого объема.
+    def _check_low_volume(self, data: Dict[str, np.ndarray]):
+        """Проверка условия низкого объема (полностью на NumPy)."""
+        if len(data['volume']) < self.vol_period:
+            return False, {'value': data['volume'][-1], 'threshold': 0}
 
-        volume <= percentile(volume, vol_period, vol_pctl)
+        period_volumes = data['volume'][-self.vol_period:]
+        current_volume = period_volumes[-1]
 
-        Returns:
-            (bool, dict): (результат проверки, детали)
-        """
-        current_volume = candles[-1].volume
-
-        # Берем предыдущие vol_period свечей (БЕЗ текущей, чтобы избежать look-ahead bias)
-        if len(candles) >= self.vol_period + 1:
-            period_candles = candles[-(self.vol_period + 1):-1]
-        else:
-            period_candles = candles[:-1] if len(candles) > 1 else candles
-
-        volumes = [c.volume for c in period_candles]
-
-        threshold = np.percentile(volumes, self.vol_pctl)
+        threshold = np.percentile(period_volumes, self.vol_pctl)
         result = current_volume <= threshold
 
-        details = {
-            'value': round(current_volume, 2),
-            'threshold': round(threshold, 2)
-        }
-
+        details = {'value': current_volume, 'threshold': threshold}
         return result, details
 
-    def _check_narrow_range(self, candles: list):
-        """
-        Проверка условия узкого диапазона.
+    def _check_narrow_range(self, data: Dict[str, np.ndarray]):
+        """Проверка условия узкого диапазона (полностью на NumPy)."""
+        if len(data['high']) < self.range_period:
+            return False, {'value': (data['high'][-1] - data['low'][-1]), 'threshold': 0}
 
-        (high - low) <= percentile(range, range_period, rng_pctl)
-
-        Returns:
-            (bool, dict): (результат проверки, детали)
-        """
-        current_range = candles[-1].high - candles[-1].low
-
-        # Берем предыдущие range_period свечей (БЕЗ текущей, чтобы избежать look-ahead bias)
-        if len(candles) >= self.range_period + 1:
-            period_candles = candles[-(self.range_period + 1):-1]
-        else:
-            period_candles = candles[:-1] if len(candles) > 1 else candles
-
-        ranges = [c.high - c.low for c in period_candles]
+        period_highs = data['high'][-self.range_period:]
+        period_lows = data['low'][-self.range_period:]
+        ranges = period_highs - period_lows
+        current_range = ranges[-1]
 
         threshold = np.percentile(ranges, self.rng_pctl)
         result = current_range <= threshold
 
-        details = {
-            'value': float(f"{current_range:.8f}"),
-            'threshold': float(f"{threshold:.8f}")
-        }
-
+        details = {'value': current_range, 'threshold': threshold}
         return result, details
 
-    def _check_high_natr(self, candles: list, symbol: str):
-        """
-        Проверка условия высокого NATR.
+    def _check_high_natr(self, data: Dict[str, np.ndarray]):
+        """Проверка условия высокого NATR (полностью на NumPy)."""
+        if len(data['close']) < self.natr_period + 1:
+            return False, {'value': 0.0, 'threshold': self.natr_min}
 
-        NATR = (ATR(natr_period, MMA) / close) * 100 > natr_min
-
-        Returns:
-            (bool, dict): (результат проверки, детали)
-        """
-        # Рассчитываем ATR по методу Уайлдера (MMA)
-        atr = self._calculate_atr_wilder(candles, symbol)
-
+        # Векторизованный расчет ATR
+        atr = self._calculate_atr_vectorized(data)
         if atr == 0:
-            details = {'value': 0.0, 'threshold': self.natr_min}
-            return False, details
+            return False, {'value': 0.0, 'threshold': self.natr_min}
 
-        # NATR = (ATR / close) * 100
-        current_close = candles[-1].close
+        current_close = data['close'][-1]
         natr = (atr / current_close) * 100
 
         result = natr > self.natr_min
-        details = {
-            'value': round(natr, 4),
-            'threshold': self.natr_min
-        }
-
+        details = {'value': natr, 'threshold': self.natr_min}
         return result, details
 
-    def _calculate_atr_wilder(self, candles: list, symbol: str) -> float:
-        """
-        Расчет ATR по методу Уайлдера (Modified Moving Average).
+    def _calculate_atr_vectorized(self, data: Dict[str, np.ndarray]) -> float:
+        """Векторизованный расчет ATR по методу Уайлдера (MMA) на чистом NumPy."""
+        high = data['high']
+        low = data['low']
+        close = data['close']
 
-        True Range = max(high-low, |high-prev_close|, |low-prev_close|)
-        ATR = MMA(TR, period) = (prev_ATR * (period-1) + TR) / period
-        """
-        if len(candles) < 2:
-            return 0.0
+        # True Range
+        tr1 = high - low
+        tr2 = np.abs(high - np.roll(close, 1))
+        tr3 = np.abs(low - np.roll(close, 1))
+        
+        tr = np.maximum.reduce([tr1, tr2, tr3])
+        tr[0] = np.nan # Первый TR невалиден
 
-        # Берем нужное количество свечей
-        period_candles = candles[-self.natr_period-1:] if len(candles) >= self.natr_period + 1 else candles
+        # Расчет ATR итеративно (MMA)
+        # Первый ATR - это простое среднее за период
+        first_atr_period_values = tr[1:self.natr_period + 1]
+        if len(first_atr_period_values) < self.natr_period:
+            return 0.0 # Недостаточно данных для первого ATR
 
-        # Рассчитываем True Range для текущей свечи
-        current = period_candles[-1]
-        prev = period_candles[-2]
+        atr = np.nanmean(first_atr_period_values)
 
-        tr = max(
-            current.high - current.low,
-            abs(current.high - prev.close),
-            abs(current.low - prev.close)
-        )
-
-        # Инициализация ATR (первый раз)
-        if symbol not in self.atr_values or self.atr_values[symbol] == 0:
-            # Первый ATR = простое среднее TR за период
-            if len(period_candles) >= self.natr_period:
-                trs = []
-                for i in range(1, len(period_candles)):
-                    c = period_candles[i]
-                    p = period_candles[i-1]
-                    tr_i = max(
-                        c.high - c.low,
-                        abs(c.high - p.close),
-                        abs(c.low - p.close)
-                    )
-                    trs.append(tr_i)
-                self.atr_values[symbol] = sum(trs[-self.natr_period:]) / self.natr_period
-            else:
-                return 0.0
-
-        # MMA: ATR = (prev_ATR * (period-1) + TR) / period
-        prev_atr = self.atr_values[symbol]
-        atr = (prev_atr * (self.natr_period - 1) + tr) / self.natr_period
-        self.atr_values[symbol] = atr
-
+        # Последующие значения рассчитываются по формуле MMA
+        for i in range(self.natr_period + 1, len(tr)):
+            atr = (atr * (self.natr_period - 1) + tr[i]) / self.natr_period
+        
         return atr
 
-    def _check_growth_filter(self, candles: list):
-        """
-        Проверка фильтра роста.
 
-        growth_pct = (current_close - close[lookback]) / close[lookback] * 100
-        growth_pct >= min_growth_pct
+    def _check_growth_filter(self, data: Dict[str, np.ndarray]):
+        """Проверка фильтра роста (полностью на NumPy)."""
+        if len(data['close']) < self.lookback_period + 1:
+            return False, {'value': 0.0, 'threshold': self.min_growth_pct}
 
-        Returns:
-            (bool, dict): (результат проверки, детали)
-        """
-        if len(candles) < self.lookback_period + 1:
-            details = {'value': 0.0, 'threshold': self.min_growth_pct}
-            return False, details
-
-        current_close = candles[-1].close
-        lookback_close = candles[-self.lookback_period - 1].close
+        current_close = data['close'][-1]
+        lookback_close = data['close'][-self.lookback_period - 1]
 
         if lookback_close == 0:
-            details = {'value': 0.0, 'threshold': self.min_growth_pct}
-            return False, details
+            return False, {'value': 0.0, 'threshold': self.min_growth_pct}
 
         growth_pct = (current_close - lookback_close) / lookback_close * 100
-
         result = growth_pct >= self.min_growth_pct
-        details = {
-            'value': round(growth_pct, 4),
-            'threshold': self.min_growth_pct
-        }
-
+        details = {'value': growth_pct, 'threshold': self.min_growth_pct}
         return result, details
 
     def get_window(self, symbol: str) -> Optional[RollingWindow]:
@@ -332,3 +243,61 @@ class SignalGenerator:
     def get_stats(self) -> Dict[str, int]:
         """Получение статистики по окнам."""
         return {symbol: len(window) for symbol, window in self.windows.items()}
+
+    def _determine_direction(self, data: Dict[str, np.ndarray]) -> Optional[str]:
+        """Определяет направление (LONG/SHORT) для сигнала-кандидата."""
+        prints_dir = self._check_prints_direction(data)
+        hldir_dir = self._check_hldir_direction(data)
+
+        if self.entry_logic_mode == "Принты и HLdir":
+            if prints_dir and prints_dir == hldir_dir:
+                return prints_dir
+        elif self.entry_logic_mode == "Только по принтам":
+            return prints_dir
+        elif self.entry_logic_mode == "Только по HLdir":
+            return hldir_dir
+
+        return None
+
+    def _check_prints_direction(self, data: Dict[str, np.ndarray]) -> Optional[str]:
+        """Анализ "принтов" для определения направления (полностью на NumPy)."""
+        if len(data['long_prints']) < self.prints_analysis_period:
+            return None
+
+        period_long = data['long_prints'][-self.prints_analysis_period:]
+        period_short = data['short_prints'][-self.prints_analysis_period:]
+
+        sum_long = np.sum(period_long)
+        sum_short = np.sum(period_short)
+
+        if sum_short == 0:
+            return "LONG" if sum_long > 0 else None
+
+        ratio = sum_long / sum_short
+
+        if ratio > self.prints_threshold_ratio:
+            return "LONG"
+        if ratio < 1 / self.prints_threshold_ratio:
+            return "SHORT"
+
+        return None
+
+    def _check_hldir_direction(self, data: Dict[str, np.ndarray]) -> Optional[str]:
+        """Анализ `HLdir` для определения направления (полностью на NumPy)."""
+        hldir_data = data['HLdir']
+        
+        window_end = len(hldir_data) - self.hldir_offset
+        window_start = window_end - self.hldir_window
+
+        if window_start < 0:
+            return None
+
+        period_hldir = hldir_data[window_start:window_end]
+        
+        # Игнорируем NaN значения при расчете среднего
+        avg_hldir = np.nanmean(period_hldir)
+
+        if np.isnan(avg_hldir):
+            return None
+
+        return "LONG" if avg_hldir > 0.5 else "SHORT"
